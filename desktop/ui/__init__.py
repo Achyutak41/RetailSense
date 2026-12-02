@@ -1,0 +1,1 @@
+# RetailSense desktop UI package

@@ -21,7 +21,11 @@ from PySide6.QtWidgets import (
     QWidget,
     QHeaderView,
 )
+from PySide6.QtWidgets import QTableWidgetItem
 
+from desktop.services.stock_import_service import (
+    extract_import_sources,
+)
 
 # ---------------------------------------------------------
 # IMPORT DATA STRUCTURES
@@ -60,6 +64,7 @@ class SourceSelectionDialog(QDialog):
 
         self.setWindowTitle("Choose Input Source")
         self.setFixedSize(440, 260)
+        
 
         layout = QVBoxLayout(self)
 
@@ -242,6 +247,7 @@ class StockRegistration(QWidget):
         self.store_id = store_id
 
         self.session = ImportSession()
+        self.extracted_products = []
 
         self.setWindowTitle("RetailSense - Stock Registration")
 
@@ -651,6 +657,8 @@ class StockRegistration(QWidget):
             return
 
         self.session = ImportSession()
+        self.extracted_products = []
+
 
         self.table.setRowCount(0)
 
@@ -663,24 +671,100 @@ class StockRegistration(QWidget):
     # -----------------------------------------------------
     # CONTINUE TO REVIEW
     # -----------------------------------------------------
-
     def _continue_to_review(self):
-
         if not self.session.sources:
-
             QMessageBox.warning(
                 self,
                 "No Input Sources",
                 "Please add at least one input source.",
             )
-
             return
 
-        QMessageBox.information(
-            self,
-            "Next Step",
-            "Your input sources are collected successfully.\n\n"
-            "Product extraction, duplicate consolidation, "
-            "and review will be implemented in the next checkpoint.\n\n"
-            "No database changes have been made.",
-        )
+        result = extract_import_sources(self.session.sources)
+        self.extracted_products = result.products
+        self.table.setRowCount(0)
+        review_count = 0
+
+        for product in self.extracted_products:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+
+            barcode = product.barcode or "NOT DETECTED"
+            quantity = (
+                format(product.quantity, "f")
+                if product.quantity is not None
+                else "NOT DETECTED"
+            )
+
+            if len(product.mrp_values_paise) > 1:
+                mrp = "CONFLICT - REVIEW"
+            elif product.mrp_paise is None:
+                mrp = "NOT DETECTED"
+            else:
+                mrp = f"₹ {product.mrp_paise / 100:.2f}"
+
+            if product.needs_review:
+                review_count += 1
+
+            details = [
+                f"Sources: {', '.join(product.source_names)}",
+                f"Match method: {product.match_method or 'Not matched'}",
+            ]
+            if product.review_reasons:
+                details.append("Review required:")
+                details.extend(
+                    f" - {reason}" for reason in product.review_reasons
+                )
+            else:
+                details.append("No extraction warnings.")
+
+            tooltip = "\n".join(details)
+            values = [
+                barcode,
+                product.name,
+                quantity,
+                mrp,
+            ]
+
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                item.setToolTip(tooltip)
+                self.table.setItem(row, column, item)
+
+        # Display extraction summary.
+        message_lines = [
+            f"Product rows extracted: {len(self.extracted_products)}",
+            f"Rows requiring review: {review_count}",
+        ]
+
+        if result.warnings:
+            message_lines.append("\nWarnings:")
+            message_lines.extend(
+                f" - {warning}" for warning in result.warnings[:10]
+            )
+            if len(result.warnings) > 10:
+                message_lines.append(
+                    f" - And {len(result.warnings) - 10} more warnings."
+                )
+
+        if not self.extracted_products:
+            QMessageBox.warning(
+                self,
+                "No Products Extracted",
+                "\n".join(message_lines),
+            )
+            return
+
+        if result.warnings or review_count:
+            QMessageBox.warning(
+                self,
+                "Extraction Completed - Review Required",
+                "\n".join(message_lines),
+            )
+        else:
+            QMessageBox.information(
+                self,
+                "Extraction Completed",
+                "\n".join(message_lines),
+            )
+

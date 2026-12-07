@@ -5,7 +5,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
     QInputDialog,
-    QMessageBox,
+    QTabWidget,
 )
 
 from local_storage.database import (
@@ -16,23 +16,42 @@ from local_storage.database import (
 from local_storage.identity import create_tenant_and_store
 
 from desktop.ui.products import ProductManagement
+from desktop.ui.suppliers import SupplierManagement
 
 
 class RetailSenseWindow(QMainWindow):
 
     def __init__(self, tenant_id, store_id):
-
         super().__init__()
 
         self.setWindowTitle("RetailSense — POS")
         self.resize(1250, 800)
 
+        # Main application navigation
+        self.tabs = QTabWidget()
+
+        # Existing Product Management page
         self.products_page = ProductManagement(
             tenant_id=tenant_id,
             store_id=store_id,
         )
 
-        self.setCentralWidget(self.products_page)
+        # New Supplier Management page
+        self.suppliers_page = SupplierManagement(
+            tenant_id=tenant_id,
+        )
+
+        self.tabs.addTab(
+            self.products_page,
+            "Products",
+        )
+
+        self.tabs.addTab(
+            self.suppliers_page,
+            "Suppliers",
+        )
+
+        self.setCentralWidget(self.tabs)
 
 
 def get_active_store(parent=None):
@@ -40,7 +59,6 @@ def get_active_store(parent=None):
     connection = get_connection()
 
     try:
-
         store = connection.execute(
             """
             SELECT store_id, tenant_id

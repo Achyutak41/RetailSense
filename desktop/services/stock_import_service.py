@@ -1,20 +1,16 @@
 from __future__ import annotations
 
 import csv
-import os
 import re
+
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 from typing import Iterable
 
 
 class StockImportError(Exception):
-    """Base error for stock-import extraction."""
-
-
-class OCRDependencyError(StockImportError):
-    """Pillow, pytesseract, or the Tesseract executable is unavailable."""
+    """Base error for stock-import operations."""
 
 
 @dataclass
@@ -44,33 +40,26 @@ class ExtractionResult:
 
 HEADER_ALIASES = {
     "barcode": {
-        "barcode", "item code", "itemcode", "product code",
-        "code", "ean", "upc", "gtin"
+        "barcode", "item code", "itemcode",
+        "product code", "ean", "upc", "gtin"
     },
     "name": {
-        "item", "item name", "product", "product name",
-        "name", "description"
+        "item", "item name", "product",
+        "product name", "name", "description"
     },
     "quantity": {
-        "qty", "quantity", "qnty", "units", "pieces", "pcs"
+        "qty", "quantity", "qnty",
+        "units", "pieces", "pcs", "stock qty"
     },
-    "mrp": {"mrp", "mrp price", "retail price"},
+    "mrp": {
+        "mrp", "mrp price", "price",
+        "unit price", "retail price"
+    },
     "brand": {"brand", "manufacturer"},
     "package_size": {
         "package size", "pack size", "size",
         "net quantity", "weight", "volume"
     },
-}
-
-FIELD_LABELS = {
-    "barcode": r"barcode|item\s*code|product\s*code|ean|upc|gtin",
-    "name": r"product\s*name|product|item\s*name|item|name",
-    "quantity": r"quantity|qty|qnty|units|pieces|pcs",
-    "mrp": r"mrp(?:\s*price)?|m\.r\.p\.?",
-    "brand": r"brand|manufacturer",
-    "package_size": (
-        r"package\s*size|pack\s*size|size|net\s*quantity|weight|volume"
-    ),
 }
 
 
@@ -80,89 +69,81 @@ def _clean_header(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip()
 
 
-def _quantity(value: str | None) -> Decimal | None:
+def _parse_decimal(value: str | None) -> Decimal | None:
+
     if not value:
         return None
 
-    match = re.search(r"\d+(?:,\d{3})*(?:\.\d+)?", value)
+    cleaned = value.strip().replace(",", "")
 
-    if not match:
+    cleaned = re.sub(
+        r"^(?:₹|rs\.?\s*)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    if not re.fullmatch(r"\d+(?:\.\d+)?", cleaned):
         return None
 
     try:
-        result = Decimal(match.group().replace(",", ""))
-        return result if result > 0 else None
+        number = Decimal(cleaned)
     except InvalidOperation:
         return None
 
+    return number if number.is_finite() else None
 
-def _mrp_paise(value: str | None) -> int | None:
-    if not value:
+
+def _parse_quantity(value: str | None) -> Decimal | None:
+
+    number = _parse_decimal(value)
+
+    return number if number is not None and number > 0 else None
+
+
+def _parse_mrp_paise(value: str | None) -> int | None:
+
+    number = _parse_decimal(value)
+
+    if number is None or number < 0:
         return None
 
-    match = re.search(
-        r"\d+(?:\.\d{1,2})?",
-        value.replace(",", "")
+    return int(
+        (number * 100).quantize(
+            Decimal("1"),
+            rounding=ROUND_HALF_UP,
+        )
     )
-
-    if not match:
-        return None
-
-    try:
-        amount = Decimal(match.group())
-        if amount < 0:
-            return None
-
-        return int((amount * 100).quantize(Decimal("1")))
-
-    except InvalidOperation:
-        return None
 
 
 def _normalise(value: str | None) -> str | None:
+
     if not value:
         return None
 
     result = re.sub(r"[^a-z0-9]+", " ", value.casefold())
+
     return re.sub(r"\s+", " ", result).strip() or None
 
 
-def _barcode(value: str | None) -> str | None:
+def _normalise_barcode(value: str | None) -> str | None:
+
     if not value:
         return None
 
-    return re.sub(r"\s+", "", value.strip())
+    value = re.sub(r"\s+", "", value.strip())
+
+    return value or None
 
 
 def _add_reason(product: ProductDraft, reason: str) -> None:
+
     if reason not in product.review_reasons:
         product.review_reasons.append(reason)
 
 
-def _label_value(line: str, label: str) -> str | None:
-    labels = "|".join(
-        f"(?:{pattern})"
-        for pattern in FIELD_LABELS.values()
-    )
-
-    separator = r"(?:[|,;\t]|\s+-\s+)"
-
-    pattern = re.compile(
-        rf"(?:^|{separator})\s*(?:{label})\s*[:=]\s*"
-        rf"(.*?)\s*(?=(?:{separator})\s*(?:{labels})\s*[:=]|$)",
-        re.IGNORECASE,
-    )
-
-    match = pattern.search(line)
-
-    return (
-        match.group(1).strip(" \t|,;")
-        if match
-        else None
-    )
-
-
-def _make_draft(
+def _make_product(
+    *,
     name: str,
     barcode: str | None,
     quantity: str | None,
@@ -173,18 +154,14 @@ def _make_draft(
     source_type: str,
 ) -> ProductDraft:
 
-    price = _mrp_paise(mrp)
+    parsed_mrp = _parse_mrp_paise(mrp)
 
     product = ProductDraft(
         name=name.strip(),
-        barcode=_barcode(barcode),
-        quantity=_quantity(quantity),
-        mrp_paise=price,
-        brand=(
-            brand.strip()
-            if brand and brand.strip()
-            else None
-        ),
+        barcode=_normalise_barcode(barcode),
+        quantity=_parse_quantity(quantity),
+        mrp_paise=parsed_mrp,
+        brand=brand.strip() if brand and brand.strip() else None,
         package_size=(
             package_size.strip()
             if package_size and package_size.strip()
@@ -193,55 +170,68 @@ def _make_draft(
         source_names=[source_name],
         source_types=[source_type],
         mrp_values_paise=(
-            [price] if price is not None else []
+            [parsed_mrp] if parsed_mrp is not None else []
         ),
     )
 
-    if not product.barcode:
-        _add_reason(
-            product,
-            "Barcode was not detected."
-        )
-
     if product.quantity is None:
-        _add_reason(
-            product,
-            "Quantity is missing or could not be read."
-        )
+        _add_reason(product, "Quantity is missing or invalid.")
 
-    if price is None:
-        _add_reason(
-            product,
-            "MRP is missing or could not be read."
-        )
+    if product.mrp_paise is None:
+        _add_reason(product, "MRP price is missing or invalid.")
 
     return product
 
 
-def _detect_header(lines: list[str]):
-    for line_no, line in enumerate(lines):
+def _choose_delimiter(text: str, forced: str | None = None) -> str:
 
-        for delimiter in ("|", "\t", ",", ";"):
+    if forced:
+        return forced
 
-            try:
-                cells = next(
-                    csv.reader([line], delimiter=delimiter)
-                )
-            except (csv.Error, StopIteration):
-                continue
+    sample_lines = [
+        line for line in text.splitlines()[:20]
+        if line.strip()
+    ]
 
-            mapping = {}
+    sample = "\n".join(sample_lines)
 
-            for index, cell in enumerate(cells):
-                header = _clean_header(cell)
+    if "|" in sample:
+        return "|"
 
-                for field_name, aliases in HEADER_ALIASES.items():
-                    if header in aliases:
-                        mapping[field_name] = index
-                        break
+    if "\t" in sample:
+        return "\t"
 
-            if "name" in mapping and "quantity" in mapping:
-                return line_no, delimiter, mapping
+    try:
+        return csv.Sniffer().sniff(
+            sample,
+            delimiters=",;",
+        ).delimiter
+    except csv.Error:
+        return ","
+
+
+def _header_mapping(rows: list[list[str]]):
+
+    for row_index, cells in enumerate(rows[:8]):
+
+        mapping = {}
+
+        for col_index, cell in enumerate(cells):
+
+            header = _clean_header(cell)
+
+            for field_name, aliases in HEADER_ALIASES.items():
+
+                if header in aliases:
+                    mapping[field_name] = col_index
+                    break
+
+        if (
+            "name" in mapping
+            and "quantity" in mapping
+            and "mrp" in mapping
+        ):
+            return row_index, mapping
 
     return None
 
@@ -251,50 +241,48 @@ def parse_product_text(
     *,
     source_name: str = "WhatsApp text",
     source_type: str = "whatsapp_text",
+    delimiter: str | None = None,
 ) -> ExtractionResult:
-    """
-    Parse headed CSV/TSV/pipe tables or labelled records,
-    one product record per line.
-    """
 
     if not isinstance(text, str) or not text.strip():
         return ExtractionResult(
             warnings=[f"{source_name}: input is empty."]
         )
 
-    lines = (
-        text.replace("\r\n", "\n")
-        .replace("\r", "\n")
-        .splitlines()
-    )
+    chosen_delimiter = _choose_delimiter(text, delimiter)
 
-    header = _detect_header(lines)
-    result = ExtractionResult()
+    try:
+        rows = list(
+            csv.reader(
+                text.splitlines(),
+                delimiter=chosen_delimiter,
+                skipinitialspace=True,
+            )
+        )
+    except csv.Error as exc:
+        return ExtractionResult(
+            warnings=[f"{source_name}: could not parse input: {exc}"]
+        )
 
-    # Format 1: a table with a recognised header.
+    header = _header_mapping(rows)
+
+    products = []
+    warnings = []
+
     if header:
 
-        header_line, delimiter, mapping = header
+        header_row, mapping = header
 
-        for row_number, line in enumerate(
-            lines[header_line + 1:],
-            start=header_line + 2
+        for row_number, cells in enumerate(
+            rows[header_row + 1:],
+            start=header_row + 2,
         ):
 
-            if not line.strip():
+            if not any(cell.strip() for cell in cells):
                 continue
 
-            try:
-                cells = next(
-                    csv.reader([line], delimiter=delimiter)
-                )
-            except csv.Error:
-                result.warnings.append(
-                    f"Line {row_number}: could not read row."
-                )
-                continue
+            def get(field_name):
 
-            def get(field_name: str) -> str | None:
                 index = mapping.get(field_name)
 
                 if index is None or index >= len(cells):
@@ -305,191 +293,124 @@ def parse_product_text(
             name = get("name")
 
             if not name:
-                result.warnings.append(
-                    f"Line {row_number}: product name missing; row skipped."
+                warnings.append(
+                    f"{source_name}, row {row_number}: "
+                    "product name missing."
                 )
                 continue
 
-            result.products.append(
-                _make_draft(
-                    name,
-                    get("barcode"),
-                    get("quantity"),
-                    get("mrp"),
-                    get("brand"),
-                    get("package_size"),
-                    source_name,
-                    source_type,
+            products.append(
+                _make_product(
+                    name=name,
+                    barcode=get("barcode"),
+                    quantity=get("quantity"),
+                    mrp=get("mrp"),
+                    brand=get("brand"),
+                    package_size=get("package_size"),
+                    source_name=source_name,
+                    source_type=source_type,
                 )
             )
 
-    # Format 2: labelled WhatsApp records.
     else:
 
-        for row_number, raw in enumerate(lines, start=1):
+        for row_number, cells in enumerate(rows, start=1):
 
-            line = raw.strip()
+            cells = [cell.strip() for cell in cells]
 
-            if not line:
+            if not cells or not any(cells):
                 continue
 
-            values = {
-                field_name: _label_value(line, label)
-                for field_name, label in FIELD_LABELS.items()
-            }
+            if len(cells) == 3:
 
-            name = values["name"]
+                name, quantity, mrp = cells
+                barcode = None
+                brand = None
+                package_size = None
 
-            # Also accept:
-            # Rice 5 kg - Qty: 4 - MRP: 65
-            if (
-                not name
-                and values["quantity"]
-                and values["mrp"]
-            ):
+            elif len(cells) == 4:
 
-                first = re.search(
-                    r"(?:quantity|qty|qnty|units|pieces|pcs|"
-                    r"mrp(?:\s*price)?|m\.r\.p\.?)\s*[:=]",
-                    line,
-                    re.IGNORECASE,
+                barcode, name, quantity, mrp = cells
+                brand = None
+                package_size = None
+
+            else:
+                warnings.append(
+                    f"{source_name}, row {row_number}: "
+                    "expected Item | Qty | MRP."
                 )
-
-                if first:
-                    name = line[:first.start()].strip(
-                        " -|,;\t"
-                    )
+                continue
 
             if not name:
-                result.warnings.append(
-                    f"{source_name}, line {row_number}: "
-                    "product name not recognised; line skipped."
-                )
                 continue
 
-            result.products.append(
-                _make_draft(
-                    name,
-                    values["barcode"],
-                    values["quantity"],
-                    values["mrp"],
-                    values["brand"],
-                    values["package_size"],
-                    source_name,
-                    source_type,
+            products.append(
+                _make_product(
+                    name=name,
+                    barcode=barcode,
+                    quantity=quantity,
+                    mrp=mrp,
+                    brand=brand,
+                    package_size=package_size,
+                    source_name=source_name,
+                    source_type=source_type,
                 )
             )
 
-    if not result.products:
-        result.warnings.append(
-            f"{source_name}: no product rows recognised. "
-            "Use a headed table (Item, Qty, MRP) or labelled "
-            "fields (Product: ..., Qty: ..., MRP: ...)."
+    if not products:
+        warnings.append(
+            f"{source_name}: no product rows found. "
+            "Expected Item Name | Quantity | MRP Price."
         )
 
-    return result
+    return ExtractionResult(
+        products=products,
+        warnings=warnings,
+    )
 
 
-def extract_text_from_image(
-    image_path: str | Path,
+def parse_product_csv(
+    csv_path: str | Path,
     *,
-    tesseract_cmd: str | None = None,
-) -> str:
-    """
-    OCR a product-list image.
+    source_name: str | None = None,
+) -> ExtractionResult:
 
-    Tesseract must also be installed on Windows.
-    """
-
-    path = Path(image_path)
+    path = Path(csv_path)
+    display_name = source_name or path.name
 
     if not path.is_file():
-        raise StockImportError(
-            f"Image file does not exist: {path}"
+        return ExtractionResult(
+            warnings=[f"{display_name}: CSV file does not exist."]
         )
 
     try:
-        from PIL import Image, ImageEnhance, ImageOps
-        import pytesseract
 
-    except ImportError as exc:
-        raise OCRDependencyError(
-            "Install the Pillow and pytesseract Python packages "
-            "to use image OCR."
-        ) from exc
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            text = path.read_text(encoding="cp1252")
 
-    executable = (
-        tesseract_cmd
-        or os.environ.get("TESSERACT_CMD")
-    )
-
-    if executable:
-        pytesseract.pytesseract.tesseract_cmd = executable
-
-    try:
-
-        with Image.open(path) as original:
-
-            image = ImageOps.grayscale(original)
-
-            longest = max(image.size)
-
-            if longest < 1600:
-                scale = 1600 / longest
-
-                image = image.resize(
-                    (
-                        int(image.width * scale),
-                        int(image.height * scale),
-                    ),
-                    Image.Resampling.LANCZOS,
-                )
-
-            image = ImageEnhance.Contrast(image).enhance(1.6)
-
-            text = pytesseract.image_to_string(
-                image,
-                config="--oem 3 --psm 6",
-            )
-
-    except pytesseract.pytesseract.TesseractNotFoundError as exc:
-        raise OCRDependencyError(
-            "Tesseract executable not found. Install Tesseract "
-            "for Windows and set TESSERACT_CMD to the full path "
-            "of tesseract.exe."
-        ) from exc
-
-    except Exception as exc:
-        raise StockImportError(
-            f"Could not read image '{path.name}': {exc}"
-        ) from exc
+    except OSError as exc:
+        return ExtractionResult(
+            warnings=[f"{display_name}: could not read CSV: {exc}"]
+        )
 
     if not text.strip():
-        raise StockImportError(
-            f"No readable text found in '{path.name}'. "
-            "Try a clearer image."
+        return ExtractionResult(
+            warnings=[f"{display_name}: CSV file is empty."]
         )
 
-    return text
+    delimiter = _choose_delimiter(text)
 
-
-def _identity(
-    product: ProductDraft,
-) -> tuple[str, str, str] | None:
-
-    values = tuple(
-        _normalise(value)
-        for value in (
-            product.name,
-            product.brand,
-            product.package_size,
-        )
+    return parse_product_text(
+        text,
+        source_name=display_name,
+        source_type="csv_file",
+        delimiter=delimiter,
     )
 
-    return values if all(values) else None
 
-
-def _merge(
+def _merge_product(
     target: ProductDraft,
     incoming: ProductDraft,
     method: str,
@@ -497,67 +418,31 @@ def _merge(
 
     target.match_method = method
 
-    for value in incoming.source_names:
-        if value not in target.source_names:
-            target.source_names.append(value)
+    if _normalise(target.name) != _normalise(incoming.name):
+        _add_reason(
+            target,
+            "Matched records contain different product names."
+        )
 
-    for value in incoming.source_types:
-        if value not in target.source_types:
-            target.source_types.append(value)
+    for source in incoming.source_names:
+        if source not in target.source_names:
+            target.source_names.append(source)
+
+    for source_type in incoming.source_types:
+        if source_type not in target.source_types:
+            target.source_types.append(source_type)
 
     if (
         target.quantity is None
         or incoming.quantity is None
     ):
         target.quantity = None
-
         _add_reason(
             target,
-            "Quantity is missing in at least one matched source."
+            "Quantity missing in one matched source; verify the total."
         )
-
     else:
         target.quantity += incoming.quantity
-
-    if (
-        target.barcode
-        and incoming.barcode
-        and target.barcode != incoming.barcode
-    ):
-        _add_reason(
-            target,
-            "Matched records contain different barcodes."
-        )
-
-    elif not target.barcode:
-        target.barcode = incoming.barcode
-
-    if _normalise(target.name) != _normalise(incoming.name):
-        _add_reason(
-            target,
-            "Matched records contain different product names; verify identity."
-        )
-
-    for attr, label in (
-        ("brand", "brand"),
-        ("package_size", "package size"),
-    ):
-
-        current = getattr(target, attr)
-        new_value = getattr(incoming, attr)
-
-        if (
-            current
-            and new_value
-            and _normalise(current) != _normalise(new_value)
-        ):
-            _add_reason(
-                target,
-                f"Matched records contain conflicting {label} values."
-            )
-
-        elif not current and new_value:
-            setattr(target, attr, new_value)
 
     prices = sorted(
         set(
@@ -570,10 +455,9 @@ def _merge(
 
     if len(prices) > 1:
         target.mrp_paise = None
-
         _add_reason(
             target,
-            "MRP differs between sources; select the correct value."
+            "MRP differs between matched sources; select the correct value."
         )
 
     elif prices:
@@ -583,152 +467,414 @@ def _merge(
         _add_reason(target, reason)
 
 
+import unicodedata
+
+
+def _duplicate_name_key(value: str | None) -> str | None:
+    """
+    Normalize product names for duplicate detection.
+
+    Handles:
+    - Uppercase/lowercase
+    - Extra spaces
+    - Punctuation differences
+    - Unicode compatibility characters
+
+    Does NOT remove variant words such as Small, Medium,
+    Large or Premium.
+    """
+
+    if not value:
+        return None
+
+    value = unicodedata.normalize("NFKC", value)
+    value = value.casefold()
+
+    value = re.sub(
+        r"[\W_]+",
+        " ",
+        value,
+        flags=re.UNICODE,
+    )
+
+    return re.sub(r"\s+", " ", value).strip() or None
+
+
+def _duplicate_barcode(value: str | None) -> str | None:
+
+    if not value:
+        return None
+
+    return re.sub(r"\s+", "", value.strip()) or None
+
+
+def _duplicate_metadata_conflicts(
+    first: ProductDraft,
+    second: ProductDraft,
+) -> list[str]:
+
+    conflicts = []
+
+    for field_name, label in (
+        ("brand", "brand"),
+        ("package_size", "package size"),
+    ):
+
+        first_value = _duplicate_name_key(
+            getattr(first, field_name)
+        )
+
+        second_value = _duplicate_name_key(
+            getattr(second, field_name)
+        )
+
+        if (
+            first_value
+            and second_value
+            and first_value != second_value
+        ):
+            conflicts.append(label)
+
+    return conflicts
+
+
+def _merge_duplicate_product(
+    target: ProductDraft,
+    incoming: ProductDraft,
+    match_method: str,
+) -> None:
+
+    target.match_method = match_method
+
+    # Keep the original name rather than silently replacing it.
+    if (
+        _duplicate_name_key(target.name)
+        != _duplicate_name_key(incoming.name)
+    ):
+        _add_reason(
+            target,
+            "Same barcode found with different product names. "
+            "Verify product identity.",
+        )
+
+    # Preserve barcode if the existing record does not have one.
+    if not target.barcode and incoming.barcode:
+        target.barcode = incoming.barcode
+
+    # Preserve brand and package information.
+    for field_name in ("brand", "package_size"):
+
+        existing_value = getattr(target, field_name)
+        incoming_value = getattr(incoming, field_name)
+
+        if not existing_value and incoming_value:
+            setattr(target, field_name, incoming_value)
+
+        elif (
+            existing_value
+            and incoming_value
+            and _duplicate_name_key(existing_value)
+            != _duplicate_name_key(incoming_value)
+        ):
+            _add_reason(
+                target,
+                f"Conflicting {field_name.replace('_', ' ')} "
+                "found in duplicate records.",
+            )
+
+    # Combine source information.
+    for source_name in incoming.source_names:
+
+        if source_name not in target.source_names:
+            target.source_names.append(source_name)
+
+    for source_type in incoming.source_types:
+
+        if source_type not in target.source_types:
+            target.source_types.append(source_type)
+
+    # Add quantities.
+    if (
+        target.quantity is None
+        or incoming.quantity is None
+    ):
+
+        target.quantity = None
+
+        _add_reason(
+            target,
+            "Quantity is missing in one of the duplicate records. "
+            "Total quantity requires review.",
+        )
+
+    else:
+        target.quantity += incoming.quantity
+
+    # Collect all observed prices.
+    existing_prices = (
+        target.mrp_values_paise
+        or (
+            [target.mrp_paise]
+            if target.mrp_paise is not None
+            else []
+        )
+    )
+
+    incoming_prices = (
+        incoming.mrp_values_paise
+        or (
+            [incoming.mrp_paise]
+            if incoming.mrp_paise is not None
+            else []
+        )
+    )
+
+    all_prices = sorted(
+        set(existing_prices + incoming_prices)
+    )
+
+    target.mrp_values_paise = all_prices
+
+    if len(all_prices) > 1:
+
+        target.mrp_paise = None
+
+        _add_reason(
+            target,
+            "Different prices found for this product. "
+            "Select the correct price during review.",
+        )
+
+    elif len(all_prices) == 1:
+
+        target.mrp_paise = all_prices[0]
+
+    else:
+        target.mrp_paise = None
+
+    # Preserve other review warnings.
+    for reason in incoming.review_reasons:
+        _add_reason(target, reason)
+
+
 def consolidate_products(
     products: Iterable[ProductDraft],
 ) -> list[ProductDraft]:
     """
-    Merge exact barcodes, or complete name + brand + package matches only.
+    Consolidate duplicate stock records.
+
+    Matching priority:
+        1. Exact barcode.
+        2. Exact normalized product name.
+
+    Name-based matching is allowed only when known barcodes
+    and known brand/package values do not conflict.
+
+    Ambiguous records remain separate for manual review.
     """
 
     output: list[ProductDraft] = []
 
+    # O(1) barcode lookup.
+    barcode_index: dict[str, ProductDraft] = {}
+
+    # A name can map to multiple products if they have
+    # different barcodes or conflicting product details.
+    name_index: dict[str, list[ProductDraft]] = {}
+
     for incoming in products:
 
-        incoming_code = _barcode(incoming.barcode)
-        found = None
-        method = None
+        incoming_barcode = _duplicate_barcode(
+            incoming.barcode
+        )
 
-        # First priority: exact barcode.
-        if incoming_code:
+        name_key = _duplicate_name_key(
+            incoming.name
+        )
 
-            for existing in output:
+        if not name_key:
 
-                if _barcode(existing.barcode) == incoming_code:
-                    found = existing
-                    method = "exact_barcode"
-                    break
+            _add_reason(
+                incoming,
+                "Product name is empty. Duplicate matching is impossible.",
+            )
 
-        # Second priority: name + brand + package size.
-        if found is None:
+            output.append(incoming)
+            continue
 
-            key = _identity(incoming)
+        same_name_records = name_index.get(
+            name_key,
+            [],
+        )
 
-            if key:
+        # -------------------------------------------------
+        # PRIORITY 1: EXACT BARCODE
+        # -------------------------------------------------
 
-                for existing in output:
+        matched = (
+            barcode_index.get(incoming_barcode)
+            if incoming_barcode
+            else None
+        )
 
-                    if _identity(existing) != key:
-                        continue
+        match_method = (
+            "exact_barcode"
+            if matched is not None
+            else None
+        )
 
-                    old_code = _barcode(existing.barcode)
+        # -------------------------------------------------
+        # PRIORITY 2: EXACT NORMALIZED PRODUCT NAME
+        # -------------------------------------------------
 
-                    # Different known barcodes must not be merged.
-                    if (
-                        incoming_code
-                        and old_code
-                        and incoming_code != old_code
-                    ):
-                        continue
+        if matched is None:
 
-                    found = existing
-                    method = "name_brand_package"
-                    break
+            compatible_candidates = []
 
-        if found is None:
+            for existing in same_name_records:
 
-            if (
-                not incoming_code
-                and _identity(incoming) is None
-            ):
+                existing_barcode = _duplicate_barcode(
+                    existing.barcode
+                )
+
+                # Two different known barcodes are different identities.
+                if (
+                    incoming_barcode
+                    and existing_barcode
+                    and incoming_barcode != existing_barcode
+                ):
+                    continue
+
+                # Different known brand/package values prevent merging.
+                conflicts = _duplicate_metadata_conflicts(
+                    existing,
+                    incoming,
+                )
+
+                if conflicts:
+                    continue
+
+                compatible_candidates.append(existing)
+
+            if len(compatible_candidates) == 1:
+
+                matched = compatible_candidates[0]
+                match_method = "exact_normalized_name"
+
+            elif len(compatible_candidates) > 1:
+
                 _add_reason(
                     incoming,
-                    "Cannot safely auto-match without a barcode "
-                    "or complete name, brand and package size.",
+                    "Ambiguous duplicate: multiple existing products "
+                    "have this name. Review barcode and product details.",
                 )
+
+                for candidate in compatible_candidates:
+
+                    _add_reason(
+                        candidate,
+                        "Another product has the same name. "
+                        "Manual identity review is required.",
+                    )
+
+            elif same_name_records:
+
+                _add_reason(
+                    incoming,
+                    "Same product name exists with conflicting barcode, "
+                    "brand or package details. Kept separate.",
+                )
+
+                for candidate in same_name_records:
+
+                    _add_reason(
+                        candidate,
+                        "Another record has the same name but conflicting "
+                        "identity details.",
+                    )
+
+        # -------------------------------------------------
+        # NO MATCH: CREATE SEPARATE PREVIEW ROW
+        # -------------------------------------------------
+
+        if matched is None:
 
             output.append(incoming)
 
-        else:
-            _merge(found, incoming, method or "unknown")
+            name_index.setdefault(
+                name_key,
+                [],
+            ).append(incoming)
+
+            if incoming_barcode:
+
+                barcode_index.setdefault(
+                    incoming_barcode,
+                    incoming,
+                )
+
+            continue
+
+        # -------------------------------------------------
+        # MATCH FOUND: CONSOLIDATE
+        # -------------------------------------------------
+
+        _merge_duplicate_product(
+            matched,
+            incoming,
+            match_method or "unknown",
+        )
+
+        # A barcode may have been supplied by a later source
+        # for a record that previously had no barcode.
+        matched_barcode = _duplicate_barcode(
+            matched.barcode
+        )
+
+        if matched_barcode:
+
+            barcode_index.setdefault(
+                matched_barcode,
+                matched,
+            )
 
     return output
 
+def extract_single_source(source: object) -> ExtractionResult:
 
-def extract_import_sources(
-    sources: Iterable[object],
-) -> ExtractionResult:
-    """
-    Extract WhatsApp and product-list images.
-    Report GST invoice and voice sources as pending.
-    """
+    source_type = getattr(source, "source_type", None)
 
-    products: list[ProductDraft] = []
-    warnings: list[str] = []
+    source_name = getattr(
+        source,
+        "display_name",
+        "Unnamed source",
+    )
 
-    for source in sources:
+    if source_type == "whatsapp_text":
 
-        kind = getattr(source, "source_type", None)
-
-        display_name = getattr(
-            source,
-            "display_name",
-            "Unnamed source",
+        return parse_product_text(
+            getattr(source, "content", None) or "",
+            source_name=source_name,
+            source_type="whatsapp_text",
         )
 
-        if kind == "whatsapp_text":
+    if source_type in {"csv_file", "csv_upload"}:
 
-            parsed = parse_product_text(
-                getattr(source, "content", None) or "",
-                source_name=display_name,
-                source_type=kind,
+        file_path = getattr(source, "file_path", None)
+
+        if not file_path:
+            return ExtractionResult(
+                warnings=[f"{source_name}: CSV path is missing."]
             )
 
-            products.extend(parsed.products)
-            warnings.extend(parsed.warnings)
-
-        elif kind == "product_list_image":
-
-            path = getattr(source, "file_path", None)
-
-            if not path:
-                warnings.append(
-                    f"{display_name}: image path is missing."
-                )
-                continue
-
-            try:
-
-                ocr_text = extract_text_from_image(path)
-
-                parsed = parse_product_text(
-                    ocr_text,
-                    source_name=display_name,
-                    source_type=kind,
-                )
-
-                products.extend(parsed.products)
-                warnings.extend(parsed.warnings)
-
-            except StockImportError as exc:
-                warnings.append(str(exc))
-
-        elif kind in {
-            "gst_invoice",
-            "voice_recording",
-        }:
-
-            warnings.append(
-                f"{display_name}: "
-                f"{kind.replace('_', ' ')} extraction "
-                "is pending a later checkpoint."
-            )
-
-        else:
-            warnings.append(
-                f"{display_name}: unsupported source type '{kind}'."
-            )
+        return parse_product_csv(
+            file_path,
+            source_name=source_name,
+        )
 
     return ExtractionResult(
-        products=consolidate_products(products),
-        warnings=warnings,
+        warnings=[
+            f"{source_name}: unsupported source type '{source_type}'. "
+            "Only WhatsApp text and CSV uploads are enabled."
+        ]
     )

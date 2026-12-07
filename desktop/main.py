@@ -1,3 +1,4 @@
+
 import sys
 
 from PySide6.QtWidgets import (
@@ -15,45 +16,53 @@ from local_storage.database import (
 from local_storage.identity import create_tenant_and_store
 
 from desktop.ui.products import ProductManagement
+from desktop.ui.billing import BillingScreen
 from desktop.ui.stock_registration import StockRegistration
 from desktop.ui.suppliers import SupplierManagement
 
 
 class RetailSenseWindow(QMainWindow):
+
     def __init__(self, tenant_id, store_id):
         super().__init__()
 
         self.setWindowTitle("RetailSense — POS")
-        self.resize(1350, 850)
+        self.resize(1450, 900)
 
         self.tabs = QTabWidget()
 
-        # Existing product catalogue and inventory management.
         self.products_page = ProductManagement(
             tenant_id=tenant_id,
             store_id=store_id,
         )
 
-        # New stock-registration workflow. This page currently stores
-        # selected sources in memory only; it does not update inventory.
+        self.billing_page = BillingScreen(
+            tenant_id=tenant_id,
+            store_id=store_id,
+        )
+
         self.stock_registration_page = StockRegistration(
             tenant_id=tenant_id,
             store_id=store_id,
         )
 
-        # Existing supplier contact management.
         self.suppliers_page = SupplierManagement(
             tenant_id=tenant_id,
         )
 
         self.tabs.addTab(self.products_page, "Products")
-        self.tabs.addTab(self.stock_registration_page, "Stock Registration")
+        self.tabs.addTab(self.billing_page, "Customer Billing")
+        self.tabs.addTab(
+            self.stock_registration_page,
+            "Stock Registration",
+        )
         self.tabs.addTab(self.suppliers_page, "Suppliers")
 
         self.setCentralWidget(self.tabs)
 
 
 def get_active_store(parent=None):
+
     connection = get_connection()
 
     try:
@@ -65,6 +74,7 @@ def get_active_store(parent=None):
             LIMIT 1
             """
         ).fetchone()
+
     finally:
         connection.close()
 
@@ -96,12 +106,14 @@ def get_active_store(parent=None):
 
 
 def main():
+
     app = QApplication(sys.argv)
     app.setApplicationName("RetailSense")
 
     initialize_database()
 
     identity = get_active_store()
+
     if identity is None:
         return 0
 
@@ -111,6 +123,7 @@ def main():
         tenant_id=tenant_id,
         store_id=store_id,
     )
+
     window.show()
 
     return app.exec()

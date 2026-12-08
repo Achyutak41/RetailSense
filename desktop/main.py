@@ -1,4 +1,3 @@
-
 import sys
 
 from PySide6.QtWidgets import (
@@ -15,7 +14,6 @@ from local_storage.database import (
 
 from local_storage.identity import create_tenant_and_store
 
-from desktop.ui.products import ProductManagement
 from desktop.ui.billing import BillingScreen
 from desktop.ui.stock_registration import StockRegistration
 from desktop.ui.suppliers import SupplierManagement
@@ -31,11 +29,6 @@ class RetailSenseWindow(QMainWindow):
 
         self.tabs = QTabWidget()
 
-        self.products_page = ProductManagement(
-            tenant_id=tenant_id,
-            store_id=store_id,
-        )
-
         self.billing_page = BillingScreen(
             tenant_id=tenant_id,
             store_id=store_id,
@@ -50,13 +43,20 @@ class RetailSenseWindow(QMainWindow):
             tenant_id=tenant_id,
         )
 
-        self.tabs.addTab(self.products_page, "Products")
-        self.tabs.addTab(self.billing_page, "Customer Billing")
+        self.tabs.addTab(
+            self.billing_page,
+            "Customer Billing",
+        )
+
         self.tabs.addTab(
             self.stock_registration_page,
             "Stock Registration",
         )
-        self.tabs.addTab(self.suppliers_page, "Suppliers")
+
+        self.tabs.addTab(
+            self.suppliers_page,
+            "Suppliers",
+        )
 
         self.setCentralWidget(self.tabs)
 

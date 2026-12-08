@@ -6,6 +6,17 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtWidgets import QInputDialog
+
+from desktop.services.stock_catalogue_service import (
+    ProductDraft,
+    consolidate_products,
+    extract_single_source,
+    preview_stock_import,
+    commit_stock_import,
+    list_inventory_products,
+    update_product_discount_percentage,
+)
 
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -25,13 +36,6 @@ from PySide6.QtWidgets import (
     QWidget,
     QHeaderView,
 )
-
-from desktop.services.stock_import_service import (
-    ProductDraft,
-    consolidate_products,
-    extract_single_source,
-)
-
 
 PAGE_SIZE = 100
 
@@ -179,9 +183,9 @@ class WhatsAppTextDialog(QDialog):
         layout.addWidget(title)
 
         instruction = QLabel(
-            "Paste rows in this format: "
-            "Product Name | Quantity | MRP Price"
-        )
+    "Paste exactly three fields: "
+    "Product Name | Quantity | Purchase Price"
+)
 
         instruction.setWordWrap(True)
         layout.addWidget(instruction)
@@ -189,10 +193,10 @@ class WhatsAppTextDialog(QDialog):
         self.editor = QPlainTextEdit()
 
         self.editor.setPlaceholderText(
-            "Tomato Ketchup Medium | 465 | 888.40\n"
-            "Moong Dal Small | 410 | 3663.27\n"
-            "Frying Pan Large | 404 | 4728.02"
-        )
+    "Tomato Ketchup Medium | 465 | 888.40\n"
+    "Moong Dal Small | 410 | 3663.27\n"
+    "Frying Pan Large | 404 | 4728.02"
+)
 
         layout.addWidget(self.editor, 1)
 
@@ -244,6 +248,7 @@ class WhatsAppTextDialog(QDialog):
 # ---------------------------------------------------------
 
 class ProductEditDialog(QDialog):
+    """Edit one temporary import row before it is saved to inventory."""
 
     def __init__(self, product: ProductDraft, parent=None):
         super().__init__(parent)
@@ -254,164 +259,87 @@ class ProductEditDialog(QDialog):
         layout = QVBoxLayout(self)
 
         title = QLabel("Edit Product Details")
-        title.setStyleSheet(
-            "font-size: 19px; font-weight: bold;"
-        )
-
+        title.setStyleSheet("font-size: 19px; font-weight: bold;")
         layout.addWidget(title)
 
         form = QGridLayout()
 
-        form.addWidget(
-            QLabel("Item Code (Barcode)"),
-            0, 0,
-        )
+        form.addWidget(QLabel("Product Name *"), 0, 0)
+        self.name_input = QLineEdit(product.name or "")
+        form.addWidget(self.name_input, 0, 1)
 
-        self.barcode_input = QLineEdit(
-            product.barcode or ""
-        )
-
-        form.addWidget(self.barcode_input, 0, 1)
-
-        form.addWidget(
-            QLabel("Item Name *"),
-            1, 0,
-        )
-
-        self.name_input = QLineEdit(product.name)
-        form.addWidget(self.name_input, 1, 1)
-
-        form.addWidget(
-            QLabel("Quantity *"),
-            2, 0,
-        )
-
+        form.addWidget(QLabel("Quantity *"), 1, 0)
         self.quantity_input = QLineEdit(
-            format(product.quantity, "f")
-            if product.quantity is not None
-            else ""
+            format(product.quantity, "f") if product.quantity is not None else ""
         )
+        form.addWidget(self.quantity_input, 1, 1)
 
-        form.addWidget(self.quantity_input, 2, 1)
-
-        form.addWidget(
-            QLabel("MRP Price (₹) *"),
-            3, 0,
-        )
-
-        self.mrp_input = QLineEdit(
+        form.addWidget(QLabel("Purchase Price (₹) *"), 2, 0)
+        self.price_input = QLineEdit(
             f"{product.mrp_paise / 100:.2f}"
-            if product.mrp_paise is not None
-            else ""
+            if product.mrp_paise is not None else ""
         )
-
-        form.addWidget(self.mrp_input, 3, 1)
+        form.addWidget(self.price_input, 2, 1)
 
         layout.addLayout(form)
 
         buttons = QDialogButtonBox()
-
-        save = buttons.addButton(
-            "Review Changes",
-            QDialogButtonBox.ButtonRole.AcceptRole,
+        save_button = buttons.addButton(
+            "Review Changes", QDialogButtonBox.ButtonRole.AcceptRole
         )
-
-        cancel = buttons.addButton(
-            "Cancel",
-            QDialogButtonBox.ButtonRole.RejectRole,
+        cancel_button = buttons.addButton(
+            "Cancel", QDialogButtonBox.ButtonRole.RejectRole
         )
-
-        save.clicked.connect(
-            self._validate_and_accept
-        )
-
-        cancel.clicked.connect(self.reject)
-
+        save_button.clicked.connect(self._validate_and_accept)
+        cancel_button.clicked.connect(self.reject)
         layout.addWidget(buttons)
 
         self.setStyleSheet(_popup_stylesheet())
 
     def _validate_and_accept(self):
-
         if not self.name_input.text().strip():
-
-            QMessageBox.warning(
-                self,
-                "Validation",
-                "Product name is required.",
-            )
-
+            QMessageBox.warning(self, "Validation", "Product name is required.")
             self.name_input.setFocus()
             return
 
         try:
-            qty = Decimal(
-                self.quantity_input.text().strip()
-            )
-
-            if not qty.is_finite() or qty <= 0:
+            quantity = Decimal(self.quantity_input.text().strip())
+            if not quantity.is_finite() or quantity <= 0:
                 raise InvalidOperation
-
         except (InvalidOperation, ValueError):
-
             QMessageBox.warning(
-                self,
-                "Invalid Quantity",
-                "Enter a quantity greater than zero.",
+                self, "Invalid Quantity", "Enter a quantity greater than zero."
             )
-
             self.quantity_input.setFocus()
             return
 
         try:
-            mrp = Decimal(
-                self.mrp_input.text()
-                .strip()
-                .replace(",", "")
-                .replace("₹", "")
+            price = Decimal(
+                self.price_input.text().strip().replace(",", "").replace("₹", "")
             )
-
-            if not mrp.is_finite() or mrp < 0:
+            if not price.is_finite() or price < 0:
                 raise InvalidOperation
-
         except (InvalidOperation, ValueError):
-
             QMessageBox.warning(
-                self,
-                "Invalid MRP",
-                "Enter a valid MRP price (zero or greater).",
+                self, "Invalid Purchase Price", "Enter a valid purchase price (zero or greater)."
             )
-
-            self.mrp_input.setFocus()
+            self.price_input.setFocus()
             return
 
         self.accept()
 
     def get_data(self):
-
-        quantity = Decimal(
-            self.quantity_input.text().strip()
+        quantity = Decimal(self.quantity_input.text().strip())
+        price = Decimal(
+            self.price_input.text().strip().replace(",", "").replace("₹", "")
         )
-
-        mrp = Decimal(
-            self.mrp_input.text()
-            .strip()
-            .replace(",", "")
-            .replace("₹", "")
+        purchase_price_paise = int(
+            (price * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
         )
-
-        mrp_paise = int(
-            (mrp * 100).quantize(
-                Decimal("1"),
-                rounding=ROUND_HALF_UP,
-            )
-        )
-
         return {
-            "barcode": self.barcode_input.text().strip() or None,
             "name": self.name_input.text().strip(),
             "quantity": quantity,
-            "mrp_paise": mrp_paise,
+            "mrp_paise": purchase_price_paise,
         }
 
 
@@ -452,6 +380,195 @@ def _popup_stylesheet():
 # ---------------------------------------------------------
 # MAIN STOCK REGISTRATION SCREEN
 # ---------------------------------------------------------
+class SavedInventoryDialog(QDialog):
+
+    def __init__(self, store_id: str, parent=None):
+        super().__init__(parent)
+
+        self.store_id = store_id
+        self.products = []
+
+        self.setWindowTitle("Saved Inventory")
+        self.resize(1050, 650)
+
+        root = QVBoxLayout(self)
+
+        heading = QLabel("Saved Product Inventory")
+        heading.setStyleSheet(
+            "font-size: 21px; font-weight: bold;"
+        )
+        root.addWidget(heading)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText(
+            "Search saved product name..."
+        )
+
+        root.addWidget(self.search_input)
+
+        self.table = QTableWidget(0, 6)
+
+        self.table.setHorizontalHeaderLabels([
+            "Product Name",
+            "Purchase Price",
+            "Discount %",
+            "Selling Price",
+            "Available Stock",
+            "Product ID",
+        ])
+
+        self.table.setColumnHidden(5, True)
+
+        self.table.setSelectionBehavior(
+            QAbstractItemView.SelectionBehavior.SelectRows
+        )
+
+        self.table.setSelectionMode(
+            QAbstractItemView.SelectionMode.SingleSelection
+        )
+
+        self.table.setEditTriggers(
+            QAbstractItemView.EditTrigger.NoEditTriggers
+        )
+
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
+
+        root.addWidget(self.table, 1)
+
+        actions = QHBoxLayout()
+
+        self.discount_button = QPushButton(
+            "Edit Discount Percentage"
+        )
+
+        self.refresh_button = QPushButton("Refresh")
+
+        actions.addWidget(self.discount_button)
+        actions.addWidget(self.refresh_button)
+        actions.addStretch(1)
+
+        root.addLayout(actions)
+
+        self.search_input.textChanged.connect(
+            self.load_products
+        )
+
+        self.refresh_button.clicked.connect(
+            self.load_products
+        )
+
+        self.discount_button.clicked.connect(
+            self.edit_discount
+        )
+
+        self.load_products()
+
+    def load_products(self):
+
+        try:
+            self.products = list_inventory_products(
+                store_id=self.store_id,
+                search_text=self.search_input.text(),
+                limit=5000,
+            )
+
+        except Exception as exc:
+            QMessageBox.critical(
+                self,
+                "Inventory Error",
+                str(exc),
+            )
+            return
+
+        self.table.setRowCount(len(self.products))
+
+        for row, product in enumerate(self.products):
+
+            discount = (
+                product["discount_percentage_basis_points"] / 100
+            )
+
+            values = (
+                product["name"],
+                f"₹ {product['purchase_price_paise'] / 100:.2f}",
+                f"{discount:.2f}%",
+                f"₹ {product['selling_price_paise'] / 100:.2f}",
+                str(product["quantity_on_hand"]),
+                product["product_id"],
+            )
+
+            for column, value in enumerate(values):
+
+                self.table.setItem(
+                    row,
+                    column,
+                    QTableWidgetItem(str(value)),
+                )
+
+    def edit_discount(self):
+
+        row = self.table.currentRow()
+
+        if row < 0 or row >= len(self.products):
+
+            QMessageBox.information(
+                self,
+                "Select Product",
+                "Select a saved product first.",
+            )
+
+            return
+
+        product = self.products[row]
+
+        current_discount = (
+            product["discount_percentage_basis_points"] / 100
+        )
+
+        value, accepted = QInputDialog.getDouble(
+            self,
+            "Product Discount",
+            f"Discount percentage for {product['name']}:",
+            current_discount,
+            0.00,
+            100.00,
+            2,
+        )
+
+        if not accepted:
+            return
+
+        try:
+            result = update_product_discount_percentage(
+                product_id=product["product_id"],
+                store_id=self.store_id,
+                discount_percentage=value,
+            )
+
+        except Exception as exc:
+
+            QMessageBox.critical(
+                self,
+                "Discount Update Failed",
+                str(exc),
+            )
+
+            return
+
+        QMessageBox.information(
+            self,
+            "Discount Updated",
+            f"Product: {product['name']}\n"
+            f"Purchase Price: "
+            f"₹ {result['purchase_price_paise'] / 100:.2f}\n"
+            f"Discount: {value:.2f}%\n"
+            f"Selling Price: "
+            f"₹ {result['selling_price_paise'] / 100:.2f}",
+        )
+
+        self.load_products()
 
 class StockRegistration(QWidget):
 
@@ -555,13 +672,12 @@ class StockRegistration(QWidget):
 
         root.addWidget(table_title)
 
-        self.table = QTableWidget(0, 5)
+        self.table = QTableWidget(0, 4)
 
         self.table.setHorizontalHeaderLabels([
-            "Item Code (Barcode)",
-            "Item",
-            "Qty",
-            "MRP Price",
+            "Product Name",
+            "Quantity",
+            "Purchase Price",
             "Action",
         ])
 
@@ -613,22 +729,42 @@ class StockRegistration(QWidget):
         footer = QHBoxLayout()
 
         self.grand_total_label = QLabel(
-            "Grand Total: ₹ 0.00"
+    "Grand Total: ₹ 0.00"
         )
 
         self.grand_total_label.setStyleSheet(
-            "font-size: 17px; font-weight: bold;"
+    "font-size: 17px; font-weight: bold;"
         )
 
-        self.reset_button = QPushButton(
-            "Clear Import Session"
+        self.commit_button = QPushButton(
+    "Confirm & Save to Inventory"
         )
+
+        self.commit_button.setEnabled(False)
+
+        self.inventory_button = QPushButton(
+    "Manage Saved Inventory"
+)
+
+        self.reset_button = QPushButton(
+    "Clear Import Session"
+)
 
         footer.addWidget(self.grand_total_label)
         footer.addStretch(1)
+        footer.addWidget(self.inventory_button)
+        footer.addWidget(self.commit_button)
         footer.addWidget(self.reset_button)
 
         root.addLayout(footer)
+
+        self.commit_button.clicked.connect(
+         self._commit_import_to_inventory
+            )
+
+        self.inventory_button.clicked.connect(
+    self._open_saved_inventory
+        )
 
         # Events
 
@@ -785,6 +921,7 @@ class StockRegistration(QWidget):
         self.add_source_button.setEnabled(False)
         self.reset_button.setEnabled(False)
         self.table.setEnabled(False)
+        self._refresh_commit_button()
 
         self.status_label.setText(
             f"Queued {len(sources)} source(s). "
@@ -814,6 +951,7 @@ class StockRegistration(QWidget):
                     f"Ready. {len(self.extracted_products):,} "
                     "product row(s) in preview."
                 )
+                self._refresh_commit_button()
 
             return
 
@@ -883,6 +1021,7 @@ class StockRegistration(QWidget):
             f"{len(self.extracted_products):,} consolidated row(s) "
             f"in preview; {len(result.warnings)} warning(s)."
         )
+        self._refresh_commit_button()
 
     def _on_worker_finished(self):
 
@@ -973,6 +1112,7 @@ class StockRegistration(QWidget):
             self.grand_total_label.setText(
                 "Grand Total: ₹ 0.00"
             )
+            self._refresh_commit_button()
 
             return
 
@@ -996,8 +1136,6 @@ class StockRegistration(QWidget):
 
             absolute_index = start + visible_row
 
-            barcode = product.barcode or "NOT PROVIDED"
-
             quantity = (
                 format(product.quantity, "f")
                 if product.quantity is not None
@@ -1010,8 +1148,7 @@ class StockRegistration(QWidget):
                 else "NOT DETECTED"
             )
 
-            if len(product.mrp_values_paise) > 1:
-                mrp = "CONFLICT - REVIEW"
+            # Duplicate products retain the first valid purchase price.
 
             tooltip_parts = [
                 f"Source(s): {', '.join(product.source_names)}",
@@ -1026,7 +1163,6 @@ class StockRegistration(QWidget):
             tooltip = "\n".join(tooltip_parts)
 
             values = (
-                barcode,
                 product.name,
                 quantity,
                 mrp,
@@ -1052,7 +1188,7 @@ class StockRegistration(QWidget):
 
             self.table.setCellWidget(
                 visible_row,
-                4,
+                3,
                 edit_button,
             )
 
@@ -1100,6 +1236,7 @@ class StockRegistration(QWidget):
             )
 
         self.grand_total_label.setText(total_text)
+        self._refresh_commit_button()
 
     # -----------------------------------------------------
     # PAGE NAVIGATION
@@ -1126,52 +1263,26 @@ class StockRegistration(QWidget):
     # -----------------------------------------------------
 
     def _edit_product_row(self, row_index: int):
-
-        if (
-            row_index < 0
-            or row_index >= len(self.extracted_products)
-        ):
+        if row_index < 0 or row_index >= len(self.extracted_products):
             return
 
         product = self.extracted_products[row_index]
-
         dialog = ProductEditDialog(product, self)
-
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
 
         updated = dialog.get_data()
 
-        # Do not introduce a duplicate barcode through manual editing.
-        for index, other in enumerate(self.extracted_products):
-
-            if (
-                index != row_index
-                and updated["barcode"]
-                and other.barcode == updated["barcode"]
-            ):
-
-                QMessageBox.warning(
-                    self,
-                    "Duplicate Barcode",
-                    "This barcode is already assigned to another preview row.",
-                )
-
-                return
-
         old_values = (
-            f"Item: {product.name}\n"
-            f"Barcode: {product.barcode or 'Not provided'}\n"
+            f"Product: {product.name}\n"
             f"Quantity: {product.quantity if product.quantity is not None else 'Missing'}\n"
-            f"MRP: "
+            f"Purchase Price: "
             f"{f'₹ {product.mrp_paise / 100:.2f}' if product.mrp_paise is not None else 'Missing'}"
         )
-
         new_values = (
-            f"Item: {updated['name']}\n"
-            f"Barcode: {updated['barcode'] or 'Not provided'}\n"
+            f"Product: {updated['name']}\n"
             f"Quantity: {updated['quantity']}\n"
-            f"MRP: ₹ {updated['mrp_paise'] / 100:.2f}"
+            f"Purchase Price: ₹ {updated['mrp_paise'] / 100:.2f}"
         )
 
         answer = QMessageBox.question(
@@ -1180,38 +1291,27 @@ class StockRegistration(QWidget):
             f"Old details:\n{old_values}\n\n"
             f"New details:\n{new_values}\n\n"
             "Apply these changes to this temporary preview row?",
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-
         if answer != QMessageBox.StandardButton.Yes:
             return
 
-        product.barcode = updated["barcode"]
         product.name = updated["name"]
         product.quantity = updated["quantity"]
         product.mrp_paise = updated["mrp_paise"]
-
-        product.mrp_values_paise = [
-            updated["mrp_paise"]
-        ]
-
+        product.mrp_values_paise = [updated["mrp_paise"]]
         product.review_reasons = [
-            reason
-            for reason in product.review_reasons
+            reason for reason in product.review_reasons
             if not reason.startswith((
                 "Quantity is missing or invalid",
                 "MRP price is missing or invalid",
+                "Purchase price is missing or invalid",
             ))
         ]
-
-        product.review_reasons.append(
-            "Manually edited and confirmed in preview."
-        )
+        product.review_reasons.append("Manually edited and confirmed in preview.")
 
         self._render_preview()
-
         self.status_label.setText(
             f"'{product.name}' updated in the temporary preview. "
             "No database changes were made."
@@ -1222,35 +1322,24 @@ class StockRegistration(QWidget):
     # -----------------------------------------------------
 
     def _reset_session(self):
-
-        if (
-            self._worker is not None
-            or self._pending_sources
-        ):
-
+        if self._worker is not None or self._pending_sources:
             QMessageBox.information(
                 self,
                 "Import In Progress",
                 "Please wait for current source processing to finish.",
             )
-
             return
 
-        if (
-            not self.session.sources
-            and not self.extracted_products
-        ):
+        if not self.session.sources and not self.extracted_products:
             return
 
         answer = QMessageBox.question(
             self,
             "Clear Import Session",
             "Remove all WhatsApp and CSV sources and clear the preview?",
-            QMessageBox.StandardButton.Yes
-            | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-
         if answer != QMessageBox.StandardButton.Yes:
             return
 
@@ -1262,7 +1351,225 @@ class StockRegistration(QWidget):
         self._refresh_sources()
         self._refresh_warnings()
         self._render_preview()
+        self._refresh_commit_button()
+        self.status_label.setText("Import session cleared.")
 
-        self.status_label.setText(
-            "Import session cleared."
+    # -----------------------------------------------------
+    # COMMIT BUTTON STATE
+    # -----------------------------------------------------
+
+    def _refresh_commit_button(self):
+        """Keep Confirm clickable after extraction; validate on click."""
+        extraction_running = (
+            self._worker is not None or bool(self._pending_sources)
         )
+        has_preview_rows = bool(self.extracted_products)
+        self.commit_button.setEnabled(has_preview_rows and not extraction_running)
+
+        if extraction_running:
+            tooltip = "Wait until all source files finish processing."
+        elif not has_preview_rows:
+            tooltip = "Add WhatsApp text or a CSV file to create a preview."
+        else:
+            tooltip = "Click to validate the preview and save approved stock to inventory."
+        self.commit_button.setToolTip(tooltip)
+
+    def _get_import_validation_errors(self) -> list[str]:
+        """Return row-level validation messages without changing the database."""
+        errors = []
+        for row_number, product in enumerate(self.extracted_products, start=1):
+            name = (product.name or "").strip()
+            label = name or f"Preview row {row_number}"
+
+            if not name:
+                errors.append(f"Row {row_number}: product name is required.")
+
+            try:
+                quantity = Decimal(str(product.quantity))
+                if not quantity.is_finite() or quantity <= 0:
+                    raise InvalidOperation
+            except (InvalidOperation, TypeError, ValueError):
+                errors.append(f"{label}: quantity must be greater than zero.")
+
+            price = product.mrp_paise
+            if not isinstance(price, int) or price < 0:
+                errors.append(f"{label}: enter a valid purchase price (₹0.00 or more).")
+
+            # Duplicate-name rows use the first valid price retained by
+            # consolidate_products; later duplicate prices are not conflicts.
+
+        return errors
+
+    # -----------------------------------------------------
+    # SAVED INVENTORY / DISCOUNTS
+    # -----------------------------------------------------
+
+    def _open_saved_inventory(self):
+        dialog = SavedInventoryDialog(store_id=self.store_id, parent=self)
+        dialog.exec()
+
+    # -----------------------------------------------------
+    # CONFIRM AND SAVE IMPORT
+    # -----------------------------------------------------
+
+    def _commit_import_to_inventory(self):
+        if self._worker is not None or self._pending_sources:
+            QMessageBox.information(
+                self,
+                "Import In Progress",
+                "Wait until all source extraction is complete.",
+            )
+            return
+
+        if not self.extracted_products:
+            QMessageBox.warning(
+                self,
+                "No Products",
+                "There are no extracted products to save.",
+            )
+            return
+
+        self._refresh_commit_button()
+        validation_errors = self._get_import_validation_errors()
+        if validation_errors:
+            visible_errors = validation_errors[:20]
+            message = "Correct these rows using the Edit button in the preview:\n\n"
+            message += "\n".join(f"• {error}" for error in visible_errors)
+            if len(validation_errors) > len(visible_errors):
+                message += f"\n• {len(validation_errors) - len(visible_errors)} more issue(s)."
+            QMessageBox.warning(self, "Import Needs Review", message)
+            return
+
+        try:
+            matches = preview_stock_import(
+                store_id=self.store_id,
+                products=self.extracted_products,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Validation Failed", str(exc))
+            return
+
+        price_decisions = {}
+        new_count = 0
+        existing_count = 0
+
+        for match in matches:
+            if match.ambiguous:
+                QMessageBox.warning(
+                    self,
+                    "Ambiguous Product",
+                    f"'{match.product_name}' matches {match.matching_count} saved products.\n\n"
+                    "The import has been stopped. Resolve the duplicate records "
+                    "before importing this product.",
+                )
+                return
+
+            if match.product_id is None:
+                new_count += 1
+                continue
+
+            existing_count += 1
+            old_price = match.existing_purchase_price_paise
+            incoming_price = match.incoming_purchase_price_paise
+
+            if old_price == incoming_price:
+                continue
+
+            message = QMessageBox(self)
+            message.setWindowTitle("Purchase Price Difference")
+            message.setIcon(QMessageBox.Icon.Question)
+            message.setText(f"Existing product: {match.product_name}")
+            message.setInformativeText(
+                f"Existing purchase price: ₹ {old_price / 100:.2f}\n"
+                f"Incoming purchase price: ₹ {incoming_price / 100:.2f}\n\n"
+                "Choose how to handle this price difference."
+            )
+
+            update_button = message.addButton(
+                "Update Purchase Price", QMessageBox.ButtonRole.AcceptRole
+            )
+            keep_button = message.addButton(
+                "Keep Existing Price", QMessageBox.ButtonRole.DestructiveRole
+            )
+            cancel_button = message.addButton(
+                "Cancel Import", QMessageBox.ButtonRole.RejectRole
+            )
+            message.exec()
+            clicked = message.clickedButton()
+
+            if clicked is cancel_button:
+                return
+            if clicked is update_button:
+                price_decisions[match.draft_index] = "update"
+            elif clicked is keep_button:
+                price_decisions[match.draft_index] = "keep"
+            else:
+                return
+
+        total_quantity = sum(
+            (Decimal(str(product.quantity)) for product in self.extracted_products),
+            Decimal("0"),
+        )
+
+        answer = QMessageBox.question(
+            self,
+            "Confirm Stock Import",
+            f"New products: {new_count}\n"
+            f"Existing products matched: {existing_count}\n"
+            f"Total incoming quantity: {total_quantity}\n\n"
+            "Save all approved records to the permanent RetailSense inventory database?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        self.commit_button.setEnabled(False)
+        self.add_source_button.setEnabled(False)
+        self.reset_button.setEnabled(False)
+
+        try:
+            summary = commit_stock_import(
+                tenant_id=self.tenant_id,
+                store_id=self.store_id,
+                products=self.extracted_products,
+                price_decisions=price_decisions,
+            )
+        except Exception as exc:
+            self.add_source_button.setEnabled(True)
+            self.reset_button.setEnabled(True)
+            self._refresh_commit_button()
+            QMessageBox.critical(
+                self,
+                "Stock Import Failed",
+                f"The import was not completed.\n\n{exc}",
+            )
+            return
+
+        QMessageBox.information(
+            self,
+            "Stock Import Successful",
+            f"Import ID: {summary.import_id}\n\n"
+            f"New products created: {summary.created_products}\n"
+            f"Existing products updated: {summary.updated_products}\n"
+            f"Total stock added: {summary.total_quantity_added}\n"
+            f"Purchase prices updated: {summary.purchase_prices_updated}\n"
+            f"Purchase prices preserved: {summary.purchase_prices_preserved}",
+        )
+
+        # Clear the temporary preview only after the transaction succeeds.
+        self.session = ImportSession()
+        self.extracted_products = []
+        self.extraction_warnings = []
+        self.current_page = 0
+        self._refresh_sources()
+        self._refresh_warnings()
+        self._render_preview()
+        self._refresh_commit_button()
+        self.add_source_button.setEnabled(True)
+        self.reset_button.setEnabled(True)
+        self.status_label.setText(
+            "Stock import saved successfully to the permanent inventory."
+        )
+
+        self._open_saved_inventory()

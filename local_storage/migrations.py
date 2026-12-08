@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import sqlite3
@@ -19,27 +18,20 @@ MIGRATIONS: tuple[Migration, ...] = (
             """
             CREATE TABLE suppliers (
                 supplier_id TEXT PRIMARY KEY,
-                tenant_id TEXT NOT NULL
-                    REFERENCES tenants(tenant_id),
-
+                tenant_id TEXT NOT NULL REFERENCES tenants(tenant_id),
                 supplier_name TEXT NOT NULL
                     CHECK (length(trim(supplier_name)) > 0),
-
                 supplier_number TEXT NOT NULL
                     CHECK (length(trim(supplier_number)) > 0),
-
                 gstin TEXT,
                 address TEXT,
                 email TEXT,
                 contact_person TEXT,
-
                 is_active INTEGER NOT NULL DEFAULT 1
                     CHECK (is_active IN (0, 1)),
-
                 created_at TEXT NOT NULL DEFAULT (
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 ),
-
                 updated_at TEXT NOT NULL DEFAULT (
                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
                 )
@@ -55,13 +47,35 @@ MIGRATIONS: tuple[Migration, ...] = (
             """,
         ),
     ),
+    Migration(
+        version=3,
+        description="Add product discount percentage",
+        statements=(
+            """
+            ALTER TABLE products
+            ADD COLUMN discount_percentage_basis_points INTEGER
+            NOT NULL DEFAULT 0
+            CHECK (
+                discount_percentage_basis_points >= 0
+                AND discount_percentage_basis_points <= 10000
+            )
+            """,
+            """
+            CREATE INDEX idx_products_store_name
+            ON products(store_id, name)
+            """,
+        ),
+    ),
 )
 
 
 BASELINE_VERSION = 1
 
 
-def ensure_migration_table(connection: sqlite3.Connection) -> None:
+def ensure_migration_table(
+    connection: sqlite3.Connection,
+) -> None:
+
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -75,36 +89,46 @@ def ensure_migration_table(connection: sqlite3.Connection) -> None:
     )
 
 
-def get_schema_version(connection: sqlite3.Connection) -> int:
+def get_schema_version(
+    connection: sqlite3.Connection,
+) -> int:
+
     row = connection.execute(
         "SELECT MAX(version) AS version FROM schema_migrations"
     ).fetchone()
 
-    return row["version"] if row and row["version"] is not None else 0
+    return (
+        row["version"]
+        if row and row["version"] is not None
+        else 0
+    )
 
 
-def apply_migrations(connection: sqlite3.Connection) -> None:
-    """
-    Register the existing schema as version 1 and apply later migrations.
+def apply_migrations(
+    connection: sqlite3.Connection,
+) -> None:
 
-    Call this function inside an active database transaction.
-    Migration statements and their version records are committed together.
-    """
     ensure_migration_table(connection)
 
     current_version = get_schema_version(connection)
 
     if current_version == 0:
+
         connection.execute(
             """
             INSERT INTO schema_migrations (version, description)
             VALUES (?, ?)
             """,
-            (BASELINE_VERSION, "Existing RetailSense database schema"),
+            (
+                BASELINE_VERSION,
+                "Existing RetailSense database schema",
+            ),
         )
+
         current_version = BASELINE_VERSION
 
     for migration in MIGRATIONS:
+
         if migration.version <= current_version:
             continue
 
@@ -116,7 +140,10 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
             INSERT INTO schema_migrations (version, description)
             VALUES (?, ?)
             """,
-            (migration.version, migration.description),
+            (
+                migration.version,
+                migration.description,
+            ),
         )
 
         current_version = migration.version
